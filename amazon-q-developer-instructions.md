@@ -35,7 +35,19 @@ o que tem forma reconhecivel. No review, sinalize tambem:
 - Senha, token, chave privada ou connection string com credencial embutida
 - Senha fraca nao e detectada por entropia (ex: `"changeme123"`) — sinalize na
   leitura
-- O valor correto vem de variavel de ambiente, SSM ou Secrets Manager
+- O valor correto vem do Secrets Manager (ou SSM SecureString), lido em runtime
+- Segredo NAO vai em variavel de ambiente de Lambda/ECS no `template.yaml`:
+  o env fica em texto claro na configuracao da funcao, mesmo vindo de
+  `Parameter` `NoEcho` ou de `{{resolve:secretsmanager:...}}`. O env leva so a
+  referencia (`SECRET_ENV`, `*_SECRET_ARN`, `*_SECRET_ID`)
+- Nenhum `.env` / `.env.<algo>` commitado; so `.env.example` (ou `.sample`,
+  `.template`, `.dist`)
+- O `.env.example` nao lista variavel com nome de segredo (`DB_PASSWORD=`,
+  `# ANTHROPIC_API_KEY=`), nem vazia nem comentada; so a referencia
+  (`SECRET_ENV=`, `*_SECRET_ID=`). Sinalize valor que parece real no exemplo
+- A CI (`env-secret-scan.py`) pega pelo NOME da variavel/parametro e por
+  `Parameter` `NoEcho` indo para o env; sinalize na leitura o segredo com nome
+  neutro em parametro sem `NoEcho` (ex: `ACME: !Ref Acme`)
 
 ### 6. Detalhes de infraestrutura hardcoded
 - IP publico, endpoint de RDS/Aurora/ElastiCache/OpenSearch/ELB, account ID da AWS
@@ -54,8 +66,9 @@ o que tem forma reconhecivel. No review, sinalize tambem:
   `(51) 3333-4444` — nunca um numero que poderia tocar em alguem
 
 ### 8. Supressoes
-- `gitleaks:allow`, `noharm:allow-pii` (linha) e `noharm:allow-pii-file`
-  (arquivo inteiro) silenciam o scanner
+- `gitleaks:allow`, `noharm:allow-pii`, `noharm:allow-env-secret` (linha),
+  `noharm:allow-pii-file` e `noharm:allow-env-file` (arquivo inteiro) silenciam
+  o scanner
 - Toda supressao nova precisa de justificativa no proprio comentario;
   supressao sem explicacao deve ser questionada no review
 
