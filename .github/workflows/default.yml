@@ -13,6 +13,10 @@ on:
         description: "Falha o PR quando ha dado sensivel de infra ou PII (CPF/CNPJ/CNS)"
         type: boolean
         default: true
+      env_secret_blocking:
+        description: "Falha o PR quando ha segredo em variavel de ambiente: template (Lambda/ECS/Batch) ou nome de segredo em .env.example"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -107,8 +111,46 @@ jobs:
             exit 1
           fi
 
+      # Um .env commitado e o vazamento mais direto que existe, e o gitleaks so
+      # pega o valor que tem formato de provedor ou entropia: `DB_PASSWORD=senha123`
+      # passa. Aqui o criterio e o arquivo existir, nao o que ha dentro.
+      - name: Verify no .env file is committed
+        id: dotenv-check
+        continue-on-error: true
+        run: |
+          # So arquivos RASTREADOS (git ls-files): um .env criado durante o job, ou
+          # ignorado pelo .gitignore, nao e vazamento.
+          # -z porque o nome vem do PR e pode ter espaco ou quebra de linha.
+          found=0
+          while IFS= read -r -d '' f; do
+            base=${f##*/}
+            case "$base" in
+              .env|.env.*) ;;
+              *) continue ;;
+            esac
+            # .env.example / .env.sample / .env.template / .env.dist documentam as
+            # variaveis sem carregar valor real; vale tambem .env.local.example.
+            if printf '%s' "$base" | grep -qE '\.(example|sample|template|dist)(\.|$)'; then
+              continue
+            fi
+            # Escape hatch de arquivo inteiro, para o dotenv que PRECISA ter esse nome
+            # e so tem valor publico (ex.: .env.production do Vite).
+            if grep -q 'noharm:allow-env-file' -- "$f" 2>/dev/null; then
+              continue
+            fi
+            # O nome vira workflow command: quebra de linha forjaria anotacoes.
+            clean=$(printf '%s' "$f" | tr '\r\n' '  ')
+            echo "::error file=$clean::Arquivo .env commitado. Remova do git (git rm --cached) e adicione ao .gitignore; documente as variaveis em .env.example. Se ele ja teve credencial real, rotacione: o valor continua no historico. Para um dotenv so com valor publico: noharm:allow-env-file em um comentario do arquivo."
+            found=1
+          done < <(git ls-files -z)
+          if [ "$found" = "1" ]; then
+            echo "Found committed .env files (only .env.example/.sample/.template/.dist are allowed)."
+            exit 1
+          fi
+
       - name: Fail if any check failed
         if: |
+          steps.dotenv-check.outcome == 'failure' ||
           steps.sfw-check.outcome == 'failure' ||
           steps.sfw-check-workflows.outcome == 'failure' ||
           steps.sha-pin-check.outcome == 'failure' ||
@@ -127,6 +169,7 @@ jobs:
       # para distinguir "nao informado" de "informado como false".
       SECRETS_BLOCKING: ${{ toJSON(inputs.secret_scan_blocking) == 'false' && 'false' || 'true' }}
       SENSITIVE_BLOCKING: ${{ toJSON(inputs.sensitive_data_blocking) == 'false' && 'false' || 'true' }}
+      ENV_SECRET_BLOCKING: ${{ toJSON(inputs.env_secret_blocking) == 'false' && 'false' || 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -160,7 +203,8 @@ jobs:
           # Falta de arquivo e erro duro: em modo aviso um scanner ausente e
           # indistinguivel de um scanner que nao achou nada.
           missing=""
-          for f in gitleaks.toml gitleaks-infra.toml gitleaks-annotate.py pii-scan.py allowlist.txt; do
+          for f in gitleaks.toml gitleaks-infra.toml gitleaks-annotate.py pii-scan.py allowlist.txt \
+                   env-secret-scan.py; do
             if [ ! -f "$dir/$f" ]; then missing="$missing $f"; fi
           done
           if [ -n "$missing" ]; then
@@ -174,6 +218,7 @@ jobs:
         run: |
           echo "secret_scan_blocking    = $SECRETS_BLOCKING"
           echo "sensitive_data_blocking = $SENSITIVE_BLOCKING"
+          echo "env_secret_blocking     = $ENV_SECRET_BLOCKING"
 
       - name: Install gitleaks
         run: |
@@ -234,11 +279,35 @@ jobs:
           python ${{ steps.rules.outputs.dir }}/pii-scan.py . $args \
             --allowlist ${{ steps.rules.outputs.dir }}/allowlist.txt
 
+      # Mesma regra de nome do env-secret-scan dos templates, aplicada ao
+      # .env.example (e a qualquer outro dotenv rastreado): variavel com nome
+      # de segredo documenta que a aplicacao espera o segredo pelo env. Fica
+      # neste job, e nao no iac-policy, porque repositorio sem template tambem
+      # tem .env.example — e o caminho de dotenv do script nao usa PyYAML.
+      #
+      # So arquivos rastreados (git ls-files): o checkout de .noharm-shared e
+      # um .env ignorado ficam de fora. -z porque o nome vem do PR.
+      - name: Scan for secret-named variables in .env files
+        id: dotenv-secret
+        continue-on-error: true
+        env:
+          RULES_DIR: ${{ steps.rules.outputs.dir }}
+        run: |
+          mapfile -d '' -t files < <(git ls-files -z | grep -zE '(^|/)\.env(\.[^/]*)?$' || true)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "Nenhum arquivo .env rastreado."
+            exit 0
+          fi
+          args=()
+          if [ "$ENV_SECRET_BLOCKING" = "true" ]; then args+=(--blocking); fi
+          python "$RULES_DIR/env-secret-scan.py" "${args[@]}" -- "${files[@]}"
+
       - name: Fail if any check failed
         env:
           SECRETS_OUTCOME: ${{ steps.gitleaks-secrets.outcome }}
           INFRA_OUTCOME: ${{ steps.gitleaks-infra.outcome }}
           PII_OUTCOME: ${{ steps.pii-scan.outcome }}
+          DOTENV_OUTCOME: ${{ steps.dotenv-secret.outcome }}
         run: |
           # `if/then` explicito: o shell padrao da Action e `bash -e`, e a forma
           # `[ cond ] && var=1` aborta o step quando a condicao e falsa.
@@ -255,6 +324,11 @@ jobs:
             echo "PII (CPF/CNPJ/CNS) encontrada."
             if [ "$SENSITIVE_BLOCKING" = "true" ]; then fail=1; fi
           fi
+          # O script so falha em modo bloqueante ou quando nao leu um arquivo.
+          if [ "$DOTENV_OUTCOME" = "failure" ]; then
+            echo "Variavel com nome de segredo em arquivo .env (ou arquivo ilegivel)."
+            fail=1
+          fi
           if [ "$fail" = "1" ]; then
             echo "Corrija os achados acima ou justifique a supressao na linha."
             exit 1
@@ -266,6 +340,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       SENSITIVE_BLOCKING: ${{ toJSON(inputs.sensitive_data_blocking) == 'false' && 'false' || 'true' }}
+      ENV_SECRET_BLOCKING: ${{ toJSON(inputs.env_secret_blocking) == 'false' && 'false' || 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -332,20 +407,23 @@ jobs:
           IS_SHARED_REPO: ${{ github.repository == 'noharm-ai/.github' }}
         run: |
           if [ "$IS_SHARED_REPO" = "true" ]; then
-            dir="cfn-guard"
+            base="."
           else
-            dir=".noharm-shared/cfn-guard"
+            base=".noharm-shared"
           fi
+          dir="$base/cfn-guard"
           missing=""
-          for f in iam-least-privilege.guard no-sensitive-data.guard; do
-            if [ ! -f "$dir/$f" ]; then missing="$missing $f"; fi
+          for f in cfn-guard/iam-least-privilege.guard cfn-guard/no-sensitive-data.guard \
+                   security/env-secret-scan.py; do
+            if [ ! -f "$base/$f" ]; then missing="$missing $f"; fi
           done
           if [ -n "$missing" ]; then
-            echo "::error::Regras cfn-guard ausentes em $dir:$missing"
+            echo "::error::Regras de IaC ausentes em $base:$missing"
             exit 1
           fi
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
-          echo "Usando regras de: $dir"
+          echo "security_dir=$base/security" >> "$GITHUB_OUTPUT"
+          echo "Usando regras de: $base"
 
       # A lista de templates entra por env, nao por ${{ }} inline no script:
       # os nomes de arquivo vem do PR, e a interpolacao inline permitiria
@@ -389,12 +467,41 @@ jobs:
             exit 1
           fi
 
+      # Variavel de ambiente de Lambda/ECS/Batch fica em texto claro na configuracao
+      # do recurso; o template so pode passar a REFERENCIA ao segredo (ver o
+      # cabecalho do script). O PyYAML que ele importa vem do cfn-lint acima.
+      #
+      # Sem --blocking o script anota como aviso e sai 0. Template ilegivel
+      # sai 2 nos dois modos: nao lido e indistinguivel de "sem achados".
+      - name: Segredo em variavel de ambiente (env-secret-scan)
+        id: iac-env-secret
+        if: steps.discover.outputs.found == 'true'
+        continue-on-error: true
+        env:
+          TEMPLATES: ${{ steps.discover.outputs.templates }}
+          SECURITY_DIR: ${{ steps.rules.outputs.security_dir }}
+        run: |
+          mapfile -t templates < <(printf '%s\n' "$TEMPLATES" | sed '/^$/d')
+          args=()
+          if [ "$ENV_SECRET_BLOCKING" = "true" ]; then args+=(--blocking); fi
+          python "$SECURITY_DIR/env-secret-scan.py" "${templates[@]}" "${args[@]}"
+
       - name: Fail if sensitive data is blocking
         if: steps.discover.outputs.found == 'true'
         env:
           SENSITIVE_OUTCOME: ${{ steps.iac-sensitive.outcome }}
+          ENV_SECRET_OUTCOME: ${{ steps.iac-env-secret.outcome }}
         run: |
+          fail=0
           if [ "$SENSITIVE_OUTCOME" = "failure" ] && [ "$SENSITIVE_BLOCKING" = "true" ]; then
-            exit 1
+            echo "Dados sensiveis hardcoded em template."
+            fail=1
           fi
-          echo "Nenhum achado bloqueante de dado sensivel em template."
+          # O script so falha quando ha achado em modo bloqueante ou quando nao
+          # conseguiu ler um template; nos dois casos o job para.
+          if [ "$ENV_SECRET_OUTCOME" = "failure" ]; then
+            echo "Segredo em variavel de ambiente (ou template ilegivel)."
+            fail=1
+          fi
+          if [ "$fail" = "1" ]; then exit 1; fi
+          echo "Nenhum achado bloqueante em template."
