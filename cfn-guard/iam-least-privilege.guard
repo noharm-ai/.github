@@ -3,7 +3,10 @@
 #
 # Bloqueia o PR quando o template introduz:
 #   - Resource com wildcard nu "*"  (ARNs com escopo, ex. ".../index/*",
-#     viram Fn::Sub/map no template e nao sao a string "*", logo sao permitidos)
+#     viram Fn::Sub/map no template e nao sao a string "*", logo sao permitidos),
+#     salvo nas actions de approved_wildcard_only_actions
+#   - Resource "*" numa action de wildcard_actions_requiring_condition sem
+#     bloco Condition
 #   - Action contendo "*"           (ex. "*", "dynamodb:*", "s3:Get*")
 #   - iam:PassRole sem bloco Condition
 #
@@ -24,10 +27,23 @@
 
 let functions = Resources.*[ Type == 'AWS::Serverless::Function' ]
 
-# Actions que o AWS obriga a usar Resource "*" (sem suporte a resource-level permissions)
+# Actions que o AWS obriga a usar Resource "*" (sem suporte a resource-level permissions).
+# ecs:ListTasks tem o recurso container-instance na referencia da AWS, que o
+# Fargate nao tem: os exemplos da propria AWS usam "*" com a condicao ecs:cluster.
 let approved_wildcard_only_actions = [
   "ec2:DescribeSecurityGroups",
-  "ec2:DescribeSecurityGroupRules"
+  "ec2:DescribeSecurityGroupRules",
+  "ec2:DescribeNetworkInterfaces",
+  "ecs:ListServices",
+  "ecs:ListTasks"
+]
+
+# Destas, as que a AWS deixa limitar por condicao (ecs:cluster): com Resource
+# "*" o statement precisa de um bloco Condition. A regra so confere que ele
+# existe; o que ele limita e do review.
+let wildcard_actions_requiring_condition = [
+  "ecs:ListServices",
+  "ecs:ListTasks"
 ]
 
 rule sam_inline_policies_least_privilege when %functions !empty {
@@ -55,6 +71,22 @@ rule sam_inline_policies_least_privilege when %functions !empty {
               when Action is_struct {
                 Resource != "*"
                   <<Resource wildcard "*" proibido em policy IAM>>
+              }
+            }
+            when Resource exists
+                 Resource not is_struct
+                 Resource is_string
+                 Resource == "*" {
+              when Action not is_struct
+                   Action is_string
+                   Action in %wildcard_actions_requiring_condition {
+                Condition exists
+                  <<Resource "*" nesta action exige um bloco Condition (ex. ecs:cluster)>>
+              }
+              when Action is_list
+                   some Action[*] in %wildcard_actions_requiring_condition {
+                Condition exists
+                  <<Resource "*" nesta action exige um bloco Condition (ex. ecs:cluster)>>
               }
             }
             when Resource exists Resource is_list {
